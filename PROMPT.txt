@@ -1,0 +1,58 @@
+我们后端这边接口越来越多，前端同学老说某个接口慢得离谱要排查，想搞个简易的 API 网关把这些后端服务统一接进来，加点基础的路由、限流、熔断，省得每个后端都自己实现一遍。后续如果业务复杂了还可以挂鉴权、日志这些。
+
+Node.js + Hono 写，监听 3000 端口，把请求转发到配置好的后端。配置用 routes.yaml（或者 json 也行），启动的时候加载到内存。配置文件路径从 --config 参数传默认 ./config/routes.yaml。配置支持热加载，POST /admin/routes/reload 触发重新读文件不用重启进程。
+
+路由配置大概长这样：
+```
+routes:
+  - path: /api/users
+    target: http://users-service:8000
+    methods: [GET, POST, PUT]
+    rate_limit: { rps: 100, burst: 200 }
+    circuit_breaker: { failure_threshold: 5, open_duration_ms: 30000 }
+  - path: /api/orders
+    target: http://orders-service:8001
+    methods: [GET]
+    rate_limit: { rps: 50, burst: 100 }
+  - path: /api/payments
+    target: http://payments-service:8002
+    methods: [GET, POST]
+    rate_limit: { rps: 200, burst: 500, per: "ip" }
+    circuit_breaker: { failure_threshold: 10, open_duration_ms: 60000 }
+```
+
+限流这块走 token bucket 算法，每个后端独立计数（按 path 前缀分组）。默认是全局计数器，配置里 per 字段可以改成 "ip" 或者 "header:X-User-Id" 分别按 IP 或者 header 值分组计数。超限直接返回 429 不用转发了，省得打爆下游。响应头里加 X-RateLimit-Remaining、X-RateLimit-Reset 这种给前端参考。token bucket 的实现可以用一个轻量的库或者自己写，1 个核心 token bucket 加一个 map[group_key] -> bucket 就行。
+
+熔断器是三个状态：closed、open、half-open。closed 状态正常转发，连续 failure_threshold 次失败（5xx 算失败，4xx 不算）就跳到 open，open 状态直接返回 503 快速失败，过了 open_duration_ms 之后切到 half-open 放一个请求过去探测，探测成功回 closed，失败继续 open。half-open 状态下其它请求也走 503 等探测请求返回。每个后端一组熔断器状态。
+
+错误聚合这个事，如果同一个后端短时间内错误率高（5xx 占比超过 50% 且样本数 > 10），可以触发一个全局告警日志打到 stderr，告警信息里包含后端 URL、最近 60 秒的成功/失败数、当前熔断器状态。运维好排查。这个聚合可以加一个 GET /admin/alerts 端点查最近 100 条告警。
+
+header 透传要完整，下游的 response header 原样回给上游，但 Host 这种 hop-by-hop 的要剥掉（Connection、Keep-Alive、Proxy-Authenticate、Proxy-Authorization、TE、Trailer、Transfer-Encoding、Upgrade 这些）。X-Forwarded-For 链式追加（已经有 X-Forwarded-For 就追加到末尾用逗号分隔），X-Real-IP 设成客户端真实 IP。请求头的 Authorization 这种要原样透传。
+
+path 重写也支持一下，配置里加 rewrite 字段，比如 path: /api/v1/users rewrite: /users 这样匹配上 /api/v1/users 的请求实际打到 /users。rewrite 是个简单的前缀替换，不支持 regex。
+
+健康检查端点 GET /health 看网关自身状态（返回 200 加版本号、启动时间），GET /admin/routes 列出所有路由（脱敏后端地址），POST /admin/routes/reload 热加载配置不用重启，GET /admin/stats 看各后端的请求数、限流次数、熔断触发次数。
+
+中间件按顺序跑：限流 -> 熔断检查 -> 路径匹配 -> 转发 -> 响应头处理。中间件用 Hono 的 middleware 模式。
+
+启动打印一下加载的路由数量和监听端口。依赖别装太多，hono、js-yaml、uuid 三个够了，其它按需。
+
+后端超时配置。每个后端 target 可以配 timeout 字段（connect_timeout_ms、read_timeout_ms、write_timeout_ms 默认 5000/30000/30000），用 undici 的 Agent 或者 fetch 的 AbortController 实现。超时返回 504 Gateway Timeout。
+
+失败重试。配置里可以加 retry 字段，max_retries 默认 1（不重试），retry_on 默认只 502/503/504。多次重试走不同后端实例（如果有多个 target 配成数组，比如 target: ["http://users-1:8000", "http://users-2:8000"]，第二个是第一个的备机）。
+
+访问日志。每一次请求都打一条结构化日志到 stdout，包含 method、path、target、status、duration_ms、client_ip、x_forwarded_for、user_agent。日志格式 JSON 一行一条方便后续 ELK 收集。日志级别通过环境变量 LOG_LEVEL 控制（debug/info/warn/error）。
+
+指标接口。GET /admin/metrics 返回 Prometheus 格式的指标，至少包括 requests_total{path,method,status}、request_duration_seconds{path,method}、circuit_breaker_state{path}、rate_limit_rejections_total{path}、active_connections。
+
+CORS 配置。配置里加 cors 字段支持配置 allowed_origins、allowed_methods、allowed_headers、expose_headers、allow_credentials。开发环境用 * 方便调试。
+
+admin 鉴权。/admin/* 路径需要 X-Admin-Token header，token 从环境变量 ADMIN_TOKEN 读，env 没设就启动时随机生成一个打到日志。
+
+配置变更通知。POST /admin/routes/reload 成功之后发一个 webhook（配置里配 webhook_url 字段）通知运维系统。
+
+整个项目结构建议。src/index.ts 入口，src/config/ 放配置加载，src/routes/ 放路由管理，src/middleware/ 放各种中间件（限流、熔断、日志、CORS），src/proxy/ 放转发逻辑，src/circuit-breaker/ 放熔断器实现，src/rate-limiter/ 放限流器实现，src/admin/ 放管理接口。
+
+错误响应统一格式。{"error": "code", "message": "人类可读描述", "request_id": "uuid"}，所有错误响应都带一个 request_id 方便排查。
+
+启动前配置校验，加载 routes.yaml 之后立刻校验字段类型和必填字段，配错了直接退出别等服务跑起来才发现。
