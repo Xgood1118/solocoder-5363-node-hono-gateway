@@ -1,1 +1,5 @@
-PROXY 请求头处理有 bug：传 X-Forwarded-For: 1.2.3.4 给 /api/users，后端收到 x-forwarded-for="1.2.3.4, 1.2.3.4, 1.2.3.4"（应是 "1.2.3.4, 127.0.0.1"）；传 X-Real-IP: 9.10.11.12 + X-Forwarded-For: 1.2.3.4，后端收到 x-real-ip="9.10.11.12, 1.2.3.4"（应只设成 clientIp 直接覆盖）。看 src/proxy/index.ts 的 buildRequestHeaders，forEach 复制了一份原始 XFF，后面又显式 append 了一次，但实际出现 3 份 + X-Real-IP 也被链化，请修复并保持 PROMPT 原意（XFF 链式追加、X-Real-IP 覆盖）。
+修 src/proxy/index.ts 请求头 bug：
+- 入 XFF=1.2.3.4 → 后端收 XFF="1.2.3.4, 1.2.3.4, 1.2.3.4"
+- 入 X-Real-IP=9.10.11.12 + XFF=1.2.3.4 → 后端收 X-Real-IP="9.10.11.12, 1.2.3.4"
+
+getClientIp 错把 XFF 当客户端 IP。修。

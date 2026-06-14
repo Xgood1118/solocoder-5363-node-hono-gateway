@@ -1,7 +1,7 @@
 import { ManagedRoute, RouteManager } from '../routes/manager';
 import { Context } from 'hono';
 
-const HOP_BY_HOP_HEADERS = [
+const SKIP_INBOUND_HEADERS = [
   'connection',
   'keep-alive',
   'proxy-authenticate',
@@ -11,6 +11,8 @@ const HOP_BY_HOP_HEADERS = [
   'transfer-encoding',
   'upgrade',
   'host',
+  'x-forwarded-for',
+  'x-real-ip',
 ];
 
 const DEFAULT_RETRY_ON = [502, 503, 504];
@@ -29,25 +31,26 @@ export interface ProxyResult {
 
 export function buildRequestHeaders(
   ctx: Context,
-  clientIp: string
+  directClientIp: string,
+  originatingClientIp: string
 ): Record<string, string> {
   const headers: Record<string, string> = {};
   const rawHeaders = ctx.req.raw.headers;
 
   rawHeaders.forEach((value, key) => {
-    if (!HOP_BY_HOP_HEADERS.includes(key.toLowerCase())) {
+    if (!SKIP_INBOUND_HEADERS.includes(key.toLowerCase())) {
       headers[key] = value;
     }
   });
 
   const existingXff = ctx.req.header('X-Forwarded-For');
   if (existingXff) {
-    headers['X-Forwarded-For'] = `${existingXff}, ${clientIp}`;
+    headers['X-Forwarded-For'] = `${existingXff}, ${directClientIp}`;
   } else {
-    headers['X-Forwarded-For'] = clientIp;
+    headers['X-Forwarded-For'] = directClientIp;
   }
 
-  headers['X-Real-IP'] = clientIp;
+  headers['X-Real-IP'] = originatingClientIp;
 
   return headers;
 }
@@ -57,9 +60,20 @@ export function buildResponseHeaders(
   existingHeaders?: Record<string, string>
 ): Record<string, string> {
   const headers: Record<string, string> = existingHeaders || {};
+  const HOP_BY_HOP_RESPONSE = [
+    'connection',
+    'keep-alive',
+    'proxy-authenticate',
+    'proxy-authorization',
+    'te',
+    'trailer',
+    'transfer-encoding',
+    'upgrade',
+    'host',
+  ];
 
   response.headers.forEach((value, key) => {
-    if (!HOP_BY_HOP_HEADERS.includes(key.toLowerCase())) {
+    if (!HOP_BY_HOP_RESPONSE.includes(key.toLowerCase())) {
       headers[key] = value;
     }
   });
@@ -91,6 +105,10 @@ export function getClientIp(ctx: Context): string {
     return xRealIp;
   }
 
+  return getDirectClientIp(ctx);
+}
+
+export function getDirectClientIp(ctx: Context): string {
   const raw = ctx.req.raw as any;
   const conn = raw.socket || raw.connection;
   if (conn?.remoteAddress) {
@@ -104,7 +122,8 @@ export async function proxyRequest(
   ctx: Context,
   route: ManagedRoute,
   routeManager: RouteManager,
-  clientIp: string
+  directClientIp: string,
+  originatingClientIp: string
 ): Promise<ProxyResult> {
   const startTime = Date.now();
   const requestPath = ctx.req.path;
@@ -147,7 +166,7 @@ export async function proxyRequest(
     const timeoutId = setTimeout(() => controller.abort(), totalTimeout);
 
     try {
-      const requestHeaders = buildRequestHeaders(ctx, clientIp);
+      const requestHeaders = buildRequestHeaders(ctx, directClientIp, originatingClientIp);
 
       const response = await fetch(fullUrl, {
         method: ctx.req.method,

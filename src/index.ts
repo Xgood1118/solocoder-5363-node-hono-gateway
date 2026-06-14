@@ -9,7 +9,7 @@ import { circuitBreakerMiddleware } from './middleware/circuit-breaker';
 import { accessLogMiddleware } from './middleware/access-log';
 import { corsMiddleware } from './middleware/cors';
 import { adminAuthMiddleware } from './middleware/admin-auth';
-import { proxyRequest, buildResponseHeaders, getClientIp, GatewayTimeoutError } from './proxy';
+import { proxyRequest, buildResponseHeaders, getClientIp, getDirectClientIp, GatewayTimeoutError } from './proxy';
 import { isFailureStatus } from './circuit-breaker';
 import { setLogLevel, logInfo, logError } from './utils/logger';
 import { jsonError, getRequestId } from './utils/response';
@@ -99,7 +99,8 @@ async function main() {
       );
     }
 
-    const clientIp = getClientIp(ctx);
+    const originatingClientIp = getClientIp(ctx);
+    const directClientIp = getDirectClientIp(ctx);
     const target = Array.isArray(route.config.target) ? route.config.target[0] : route.config.target;
 
     ctx.set('target', target);
@@ -114,7 +115,7 @@ async function main() {
         }
       }
 
-      const proxyResult = await proxyRequest(ctx, route, routeManager, clientIp);
+      const proxyResult = await proxyRequest(ctx, route, routeManager, directClientIp, originatingClientIp);
 
       routeManager.recordRequest(
         route.config.path,
@@ -213,7 +214,7 @@ async function main() {
     });
   }, 60000);
 
-  const port = 3000;
+  const port = 8200;
   logInfo('API Gateway starting', {
     version: VERSION,
     route_count: config.routes.length,
